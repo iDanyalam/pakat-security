@@ -21,8 +21,8 @@ android {
         applicationId = "com.pakat.messenger"
         minSdk = 31          // Android 12
         targetSdk = 35
-        versionCode = (System.getenv("VERSION_CODE")?.toIntOrNull() ?: 113)
-        versionName = System.getenv("VERSION_NAME") ?: "2.7.3"
+        versionCode = (System.getenv("VERSION_CODE")?.toIntOrNull() ?: 114)
+        versionName = System.getenv("VERSION_NAME") ?: "2.7.4"
     }
 
     signingConfigs {
