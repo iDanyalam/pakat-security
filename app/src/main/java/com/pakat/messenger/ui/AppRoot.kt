@@ -68,6 +68,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.pakat.messenger.data.RefreshBus
+import com.pakat.messenger.engine.NavGuard
+import androidx.lifecycle.Lifecycle
+import androidx.navigation.NavBackStackEntry
+import androidx.navigation.NavGraph
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
@@ -152,6 +157,66 @@ fun AppRoot(
         }
     }
 
+    // لمس منو وقتی صفحه‌ی اصلی هنوز در حال ورود است (بلافاصله بعد از Back از گفتگو): لمس گم نمی‌شود ولی منو
+    // فقط بعد از پایان انیمیشن NavHost (entry در وضعیت RESUMED) باز می‌شود؛ باز شدن منو هیچ ناوبری‌ای انجام نمی‌دهد.
+    var drawerRequest by remember { mutableStateOf<String?>(null) } // id همان entry
+    fun requestDrawer(e: NavBackStackEntry) {
+        when (NavGuard.drawerTap(e.lifecycle.currentState == Lifecycle.State.RESUMED, nav.currentBackStackEntry?.id == e.id)) {
+            NavGuard.DrawerTap.OPEN -> openDrawer()
+            NavGuard.DrawerTap.DEFER -> drawerRequest = e.id
+            NavGuard.DrawerTap.IGNORE -> Unit
+        }
+    }
+    LaunchedEffect(drawerRequest) {
+        val id = drawerRequest ?: return@LaunchedEffect
+        val target = nav.currentBackStackEntry?.takeIf { it.id == id }
+        // کمی بیشتر از انیمیشن صبر می‌شود؛ اگر صفحه مستقر نشد (مثلاً برنامه به پس‌زمینه رفت) درخواست رها می‌شود
+        val ok = target != null && kotlinx.coroutines.withTimeoutOrNull(1_500) {
+            target.lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
+        } != null
+        drawerRequest = null
+        if (ok && nav.currentBackStackEntry?.id == id) openDrawer()
+    }
+
+    // ----- نگهبان ناوبری (۲.۷.۴) -----
+    // ریشه‌ی بازگشت باگ «صفحه‌ی خالی با لمس منو»: Back از صفحه‌ی گفتگو و بلافاصله لمس دکمه‌ی منو. در مدت
+    // انیمیشن برگشت، صفحه‌ی گفتگوی در حال خروج هنوز روی صفحه‌ی گفتگوها کشیده می‌شود و لمس می‌گیرد؛ دکمه‌ی
+    // بازگشت آن (←) دقیقاً جای دکمه‌ی منو (☰) است. پس لمس «منو» یک popBackStack() دوم بود که صفحه‌ی اصلی
+    // (گفتگوها) را هم از پشته بیرون می‌انداخت؛ پشته خالی می‌شد و NavHost هیچ چیزی نمی‌کشید (صفحه‌ی خالی).
+    // اگر کاربر اول کمی فهرست را اسکرول می‌کرد، انیمیشن تمام شده بود و لمس به دکمه‌ی منوی واقعی می‌رسید.
+    // راه‌حل: فقط صفحه‌ی «مستقر» (entry فعلی و RESUMED) ناوبری می‌کند و بازگشت هرگز آخرین صفحه را بیرون نمی‌اندازد.
+    fun settled(e: NavBackStackEntry): Boolean = NavGuard.canNavigate(
+        isResumed = e.lifecycle.currentState == Lifecycle.State.RESUMED,
+        isCurrentEntry = nav.currentBackStackEntry?.id == e.id,
+    )
+    fun back(e: NavBackStackEntry): () -> Unit = {
+        val isCurrent = nav.currentBackStackEntry?.id == e.id
+        val ok = NavGuard.canPop(
+            isResumed = e.lifecycle.currentState == Lifecycle.State.RESUMED,
+            isCurrentEntry = isCurrent,
+            hasPreviousEntry = nav.previousBackStackEntry != null,
+        )
+        when {
+            ok -> nav.popBackStack()
+            // لمس روی دکمه‌ی بازگشتِ صفحه‌ای که همین الان بسته شده و در حال محو شدن است: کاربر در آن لحظه
+            // صفحه‌ی اصلی و دکمه‌ی منوی همان‌جا را می‌بیند، پس همین لمس منو را (پس از پایان انیمیشن) باز می‌کند.
+            !isCurrent && nav.currentBackStackEntry?.destination?.route in topRoutes ->
+                nav.currentBackStackEntry?.let { requestDrawer(it) }
+            else -> Unit
+        }
+    }
+
+    // تور ایمنی: اگر به هر دلیل دیگری پشته بدون صفحه بماند، صفحه‌ی گفتگوها دوباره باز می‌شود (نه صفحه‌ی خالی).
+    LaunchedEffect(nav) {
+        nav.currentBackStack.collect { stack ->
+            val graphReady = runCatching { nav.graph }.isSuccess
+            val visibleCount = stack.count { it.destination !is NavGraph }
+            if (NavGuard.needsHomeRecovery(graphReady, visibleCount)) {
+                runCatching { nav.navigate("conversations") { launchSingleTop = true } }
+            }
+        }
+    }
+
     // تغییر صفحه به هر صفحه‌ی غیر اصلی (مثلاً لمس یک گفتگو پشت پرده وسط باز شدن منو) منو را کامل می‌بندد
     // تا منو یا پرده‌ی نیمه‌باز روی صفحه‌ی جدید نماند.
     LaunchedEffect(route) {
@@ -214,8 +279,14 @@ fun AppRoot(
         // تمام می‌کرد؛ آن ردیف خالی رنگ containerColor (پس‌زمینه‌ی سیاه تم تیره) را نشان می‌داد و فهرست
         // هرگز زیر قرص نمی‌رفت. حالا bottomBar نداریم: قرص و دکمه‌ی پیام جدید شناورند و خود صفحه
         // (Screen) آن‌ها را روی محتوای تمام‌صفحه می‌کشد؛ نوار ناوبری سیستم شفاف است و فقط padding می‌گیرد.
-        val pillNav: @Composable (Modifier) -> Unit = { m ->
-            BottomPillNav(m, selectedRoute = route, unread = unreadTotal, onSelect = { goTab(nav, it) })
+        // لامبدای قرص یک بار ساخته می‌شود (مقادیرش از State خوانده می‌شوند) تا باز/بسته شدن منو که AppRoot را
+        // دوباره می‌سازد، LocalBottomNav و در نتیجه ترکیب صفحه‌ی اصلی را عوض نکند.
+        val routeState = androidx.compose.runtime.rememberUpdatedState(route)
+        val unreadState = androidx.compose.runtime.rememberUpdatedState(unreadTotal)
+        val pillNav: @Composable (Modifier) -> Unit = remember(nav) {
+            @Composable { m: Modifier ->
+                BottomPillNav(m, selectedRoute = routeState.value, unread = unreadState.value, onSelect = { goTab(nav, it) })
+            }
         }
         val bottomNav: (@Composable (Modifier) -> Unit)? = if (showBottomBar) pillNav else null
         androidx.compose.runtime.CompositionLocalProvider(LocalBottomNav provides bottomNav) {
@@ -223,25 +294,38 @@ fun AppRoot(
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
         ) { pad ->
-            NavHost(nav, startDestination = "conversations", modifier = Modifier.padding(pad).consumeWindowInsets(pad)) {
-                composable("conversations") {
+            // ۲.۷.۴: هر ناوبری‌ای که از لمس می‌آید از settled(e)/back(e) می‌گذرد؛ صفحه‌ای که در حال ورود/خروج
+            // (انیمیشن NavHost) است حق ناوبری ندارد و بازگشت هرگز آخرین صفحه را از پشته بیرون نمی‌اندازد.
+            NavHost(
+                nav,
+                startDestination = "conversations",
+                modifier = Modifier.padding(pad).consumeWindowInsets(pad),
+                // محو کوتاه‌تر (پیش‌فرض ۷۰۰ms بود): پنجره‌ای که صفحه‌ی در حال خروج هنوز لمس می‌گیرد کوتاه می‌شود
+                enterTransition = { androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(NAV_FADE_MS)) },
+                exitTransition = { androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(NAV_FADE_MS)) },
+            ) {
+                composable("conversations") { e ->
                     MessagesScreen(
                         vm = vm,
-                        onOpen = { nav.navigate("thread/" + Uri.encode(it)) },
-                        onOpenFilters = { nav.navigate("filters") },
-                        onOpenDrawer = { openDrawer() },
+                        onOpen = { k -> if (settled(e)) nav.navigate("thread/" + Uri.encode(k)) },
+                        onOpenFilters = { if (settled(e)) nav.navigate("filters") },
+                        onOpenDrawer = { requestDrawer(e) },
                     )
                 }
-                composable("contacts") {
-                    ContactsScreen(vm = vm, onOpen = { nav.navigate("thread/" + Uri.encode(it)) }, onOpenDrawer = { openDrawer() })
+                composable("contacts") { e ->
+                    ContactsScreen(
+                        vm = vm,
+                        onOpen = { k -> if (settled(e)) nav.navigate("thread/" + Uri.encode(k)) },
+                        onOpenDrawer = { requestDrawer(e) },
+                    )
                 }
                 composable("thread/{key}") { e ->
                     val k = Uri.decode(e.arguments?.getString("key") ?: "")
                     ThreadScreen(
                         key = k,
                         vm = vm,
-                        onBack = { nav.popBackStack() },
-                        onOpenProfile = { nav.navigate("profile/" + Uri.encode(k)) { launchSingleTop = true } },
+                        onBack = back(e),
+                        onOpenProfile = { if (settled(e)) nav.navigate("profile/" + Uri.encode(k)) { launchSingleTop = true } },
                     )
                 }
                 composable("profile/{key}") { e ->
@@ -249,29 +333,29 @@ fun AppRoot(
                     ProfileScreen(
                         key = k,
                         vm = vm,
-                        onBack = { nav.popBackStack() },
-                        onOpenThread = { nav.popBackStack() },
+                        onBack = back(e),
+                        onOpenThread = back(e),
                     )
                 }
-                composable("filters") {
+                composable("filters") { e ->
                     RulesScreen(
                         vm = vm,
-                        onBack = { nav.popBackStack() },
-                        onEdit = { nav.navigate("rule/" + Uri.encode(it)) },
-                        onNew = { nav.navigate("rule/new") },
-                        onSim = { nav.navigate("simulator") },
+                        onBack = back(e),
+                        onEdit = { id -> if (settled(e)) nav.navigate("rule/" + Uri.encode(id)) },
+                        onNew = { if (settled(e)) nav.navigate("rule/new") },
+                        onSim = { if (settled(e)) nav.navigate("simulator") },
                     )
                 }
                 composable("rule/{id}") { e ->
-                    RuleEditorScreen(vm, Uri.decode(e.arguments?.getString("id") ?: "new"), onDone = { nav.popBackStack() })
+                    RuleEditorScreen(vm, Uri.decode(e.arguments?.getString("id") ?: "new"), onDone = back(e))
                 }
-                composable("simulator") { SimulatorScreen(onBack = { nav.popBackStack() }) }
-                composable("quarantine") { QuarantineScreen(vm, onBack = { nav.popBackStack() }) }
-                composable("settings") {
-                    SettingsScreen(vm, onBack = { nav.popBackStack() }, onSim = { nav.navigate("simulator") })
+                composable("simulator") { e -> SimulatorScreen(onBack = back(e)) }
+                composable("quarantine") { e -> QuarantineScreen(vm, onBack = back(e)) }
+                composable("settings") { e ->
+                    SettingsScreen(vm, onBack = back(e), onSim = { if (settled(e)) nav.navigate("simulator") })
                 }
-                composable("lists") { ListsScreen(vm, onBack = { nav.popBackStack() }) }
-                composable("dashboard") { DashboardScreen(vm, onBack = { nav.popBackStack() }) }
+                composable("lists") { e -> ListsScreen(vm, onBack = back(e)) }
+                composable("dashboard") { e -> DashboardScreen(vm, onBack = back(e)) }
             }
         }
         }
@@ -543,3 +627,7 @@ private fun PillNavItem(label: String, icon: ImageVector, selected: Boolean, bad
         }
     }
 }
+
+/** مدت محو جابه‌جایی صفحه‌ها (پیش‌فرض NavHost ۷۰۰ms بود). */
+private const val NAV_FADE_MS = 220
+
